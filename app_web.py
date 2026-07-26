@@ -182,6 +182,10 @@ def modal_confirmar_borrado(ids_a_borrar: list = None):
 
 def main():
     st.set_page_config(page_title="Asistente SQL Conversacional", page_icon="💬", layout="wide")
+    
+    # Forzar idioma español en la app
+    st.markdown('<html lang="es">', unsafe_allow_html=True)
+
     st.title("💬 Asistente SQL Conversacional")
     st.caption("Consultá datos de tickets de soporte hablando en lenguaje natural")
 

@@ -208,6 +208,7 @@ def main():
 
     # Barra lateral
     # Barra lateral
+    st.info("ℹ️ **Nota de rendimiento:** Esta demo utiliza el Tier Gratuito de la API de Gemini. Si realizás muchas consultas en muy pocos segundos, la API puede pedir una pausa de 30 segundos.")
     with st.sidebar:
         st.header("🚀 ¿Qué puede hacer esta app?")
         st.markdown("""
@@ -299,8 +300,12 @@ def main():
                     explicacion = res_json.get("explicacion", "")
                     sugerencias = res_json.get("sugerencias", [])
                 except Exception as e:
-                    st.error(f"Error procesando con Gemini: {e}")
-                    guardar_en_historial(pregunta_actual, "(no generado)", exitosa=False, error=str(e))
+                    error_str = str(e)
+                    if "429" in error_str or "Quota exceeded" in error_str:
+                        st.warning("⚠️ La API alcanzó un límite temporal de peticiones. Esperá unos 30 segundos e intentá de nuevo.")
+                    else:
+                        st.error(f"Error procesando con Gemini: {e}")
+                    guardar_en_historial(pregunta_actual, "(no generado)", exitosa=False, error=error_str)
                     st.stop()
 
             st.code(sql, language="sql")

@@ -15,6 +15,7 @@ import os
 import sqlite3
 import sys
 import google.generativeai as genai
+from historial import inicializar_tabla_historial, guardar_en_historial, obtener_historial
 
 DB_PATH = "tickets.db"
 MODEL = "gemini-flash-latest"  # alias que Google mantiene apuntando al Flash vigente
@@ -112,6 +113,7 @@ def main():
         sys.exit(1)
 
     genai.configure(api_key=api_key)
+    inicializar_tabla_historial()
 
     if len(sys.argv) > 1 and sys.argv[1] == "--listar-modelos":
         print("Modelos disponibles para tu cuenta:\n")
@@ -120,10 +122,19 @@ def main():
                 print(f"  - {m.name}")
         sys.exit(0)
 
-    model = genai.GenerativeModel(MODEL)
+    if len(sys.argv) > 1 and sys.argv[1] == "--historial":
+        print("Últimas consultas realizadas:\n")
+        for fecha_hora, pregunta, sql_generado, exitosa, error in obtener_historial():
+            estado = "OK" if exitosa else f"ERROR: {error}"
+            print(f"[{fecha_hora}] ({estado})")
+            print(f"  Pregunta: {pregunta}")
+            print(f"  SQL: {sql_generado}\n")
+        sys.exit(0)
 
+    model = genai.GenerativeModel("gemini-3.5-flash-lite")
     print("=== Consultas SQL en lenguaje natural (tickets de soporte) - Gemini ===")
-    print("Escribí una pregunta en español, o 'salir' para terminar.\n")
+    print("Escribí una pregunta en español, o 'salir' para terminar.")
+    print("Usá 'python consulta_nl_gemini.py --historial' para ver consultas previas.\n")
     print("Ejemplos:")
     print("  - ¿Cuántos tickets críticos hubo en los últimos 7 días?")
     print("  - ¿Qué equipo tiene más tickets con SLA incumplido?")
@@ -136,21 +147,26 @@ def main():
         if not pregunta:
             continue
 
+        sql = None
         try:
             sql = obtener_sql(model, pregunta)
             print(f"\nSQL generado:\n  {sql}\n")
 
             if not validar_sql(sql):
                 print("La consulta generada no es un SELECT válido. Se descarta por seguridad.\n")
+                guardar_en_historial(pregunta, sql, exitosa=False, error="SQL no era un SELECT válido")
                 continue
 
             columnas, filas = ejecutar_sql(sql)
             imprimir_tabla(columnas, filas)
             print()
+            guardar_en_historial(pregunta, sql, exitosa=True)
         except sqlite3.Error as e:
             print(f"Error ejecutando la consulta SQL: {e}\n")
+            guardar_en_historial(pregunta, sql or "(no generado)", exitosa=False, error=str(e))
         except Exception as e:
             print(f"Error inesperado: {e}\n")
+            guardar_en_historial(pregunta, sql or "(no generado)", exitosa=False, error=str(e))
 
 
 if __name__ == "__main__":

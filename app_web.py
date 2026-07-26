@@ -2,21 +2,25 @@
 Interfaz web conversacional (Streamlit) para el asistente de consultas SQL.
 
 Incluye:
-- Traducción a SQL vía Gemini.
+- Traducción a SQL vía Groq (Llama 3.3 70B).
+- Soporte para datos por defecto (tickets.db) o carga de datos propios (CSV / SQLite).
+- Explorador interactivo de la Base de Datos Activa (Vista previa de tablas y esquema).
+- Detección automática de esquema de datos subidos por el usuario.
 - Explicación sencilla del SQL + Sugerencias de preguntas.
 - Visualización automática de datos con Plotly (Gráficos y Métricas).
 - Exportación en CSV/Excel y gestión de historial con modal de confirmación.
 
 Para correr esta app:
-    streamlit run app_web.py
+    python -m streamlit run app_web.py
 """
 
 import io
 import json
 import os
 import sqlite3
+import tempfile
 
-import google.generativeai as genai
+from groq import Groq
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -29,10 +33,10 @@ from historial import (
     borrar_registros_especificos,
 )
 
-DB_PATH = "tickets.db"
-MODEL = "gemini-flash-latest"
+DB_PATH_DEFAULT = "tickets.db"
+MODEL = "llama-3.3-70b-versatile"
 
-ESQUEMA = """
+ESQUEMA_DEFAULT = """
 Tabla: tickets
 Columnas:
   - id INTEGER (identificador único)
@@ -47,13 +51,20 @@ Columnas:
   - descripcion TEXT
 """
 
-SYSTEM_PROMPT = f"""Sos un asistente de bases de datos que traduce preguntas en español a SQL para SQLite y ofrece contexto.
 
-Esquema de la base de datos:
-{ESQUEMA}
+@st.cache_resource
+def cargar_cliente_groq(api_key: str):
+    return Groq(api_key=api_key)
 
-Reglas estrictas:
-- Respondé ÚNICAMENTE con un objeto JSON válido (sin etiquetas ```json, sin markdown).
+
+def obtener_prompt_sistema(esquema: str) -> str:
+    return f"""Sos un asistente de bases de datos que traduce preguntas en español a SQL para SQLite y ofrece contexto.
+
+Esquema de la base de datos a consultar:
+{esquema}
+
+Reglas strictly necesarias:
+- Respondé ÚNICAMENTE con un objeto JSON válido.
 - El JSON debe tener exactamente esta estructura:
 {{
   "sql": "Consulta SQL estricta (una sola sentencia SELECT)",
@@ -64,16 +75,19 @@ Reglas estrictas:
 """
 
 
-@st.cache_resource
-def cargar_modelo(api_key: str):
-    genai.configure(api_key=api_key)
-    return genai.GenerativeModel(MODEL)
-
-
-def procesar_consulta_completa(model, pregunta: str, chat_history_text: str) -> dict:
-    prompt = f"{SYSTEM_PROMPT}\n\nHistorial reciente:\n{chat_history_text}\n\nPregunta actual: {pregunta}"
-    respuesta = model.generate_content(prompt)
-    texto = respuesta.text.strip().replace("```json", "").replace("```", "").strip()
+def procesar_consulta_completa(client: Groq, pregunta: str, chat_history_text: str, system_prompt: str) -> dict:
+    prompt_usuario = f"Historial reciente:\n{chat_history_text}\n\nPregunta actual: {pregunta}"
+    
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt_usuario}
+        ],
+        response_format={"type": "json_object"}
+    )
+    
+    texto = response.choices[0].message.content.strip()
     
     try:
         return json.loads(texto)
@@ -89,10 +103,8 @@ def validar_sql(sql: str) -> bool:
     return sql.strip().lower().startswith("select")
 
 
-def ejecutar_sql(sql: str) -> pd.DataFrame:
-    conn = sqlite3.connect(DB_PATH)
+def ejecutar_sql(sql: str, conn: sqlite3.Connection) -> pd.DataFrame:
     df = pd.read_sql_query(sql, conn)
-    conn.close()
     return df
 
 
@@ -115,13 +127,10 @@ def renderizar_grafico_o_metrica(df: pd.DataFrame):
     if num_cols == 2:
         col_x, col_y = df.columns[0], df.columns[1]
 
-        # Si la segunda columna es numérica y la primera no
         if not pd.api.types.is_numeric_dtype(df[col_x]) and pd.api.types.is_numeric_dtype(df[col_y]):
-            # Si parece fecha -> Gráfico de líneas
             if "fecha" in col_x.lower() or "dia" in col_x.lower() or "mes" in col_x.lower():
                 fig = px.line(df, x=col_x, y=col_y, markers=True, title=f"Evolución de {col_y} por {col_x}")
             else:
-                # Caso general -> Gráfico de barras
                 fig = px.bar(
                     df, 
                     x=col_x, 
@@ -134,22 +143,26 @@ def renderizar_grafico_o_metrica(df: pd.DataFrame):
                 fig.update_layout(showlegend=False)
             
             st.plotly_chart(fig, use_container_width=True)
+            return
+
+    # Caso general: Tabla
+    st.dataframe(df, use_container_width=True)
 
 
-def convertir_multiples_a_excel(consultas_seleccionadas):
+def convertir_multiples_a_excel(consultas_seleccionadas, conn):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for idx, (pregunta, sql) in enumerate(consultas_seleccionadas, start=1):
-            df = ejecutar_sql(sql)
+            df = ejecutar_sql(sql, conn)
             nombre_hoja = f"Q{idx}_{pregunta[:20]}".replace("?", "").replace("¿", "").strip()
             df.to_excel(writer, index=False, sheet_name=nombre_hoja[:30])
     return output.getvalue()
 
 
-def convertir_multiples_a_csv(consultas_seleccionadas):
+def convertir_multiples_a_csv(consultas_seleccionadas, conn):
     lineas = []
     for idx, (pregunta, sql) in enumerate(consultas_seleccionadas, start=1):
-        df = ejecutar_sql(sql)
+        df = ejecutar_sql(sql, conn)
         lineas.append(f"--- CONSULTA #{idx}: {pregunta} ---")
         lineas.append(f"SQL: {sql}")
         lineas.append(df.to_csv(index=False))
@@ -180,89 +193,221 @@ def modal_confirmar_borrado(ids_a_borrar: list = None):
             st.rerun()
 
 
-def main():
-    st.set_page_config(page_title="Asistente SQL Conversacional", page_icon="💬", layout="wide")
+def procesar_archivo_subido(uploaded_file):
+    """Carga un CSV o SQLite subido a una conexión de BD y genera su esquema dinámico."""
+    nombre_archivo = uploaded_file.name.lower()
     
-    # Forzar idioma español en la app
-    st.markdown('<html lang="es">', unsafe_allow_html=True)
+    if nombre_archivo.endswith(".csv"):
+        df = pd.read_csv(uploaded_file)
+        df.columns = [col.strip().replace(" ", "_").replace("-", "_").lower() for col in df.columns]
+        
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        nombre_tabla = "datos_personalizados"
+        df.to_sql(nombre_tabla, conn, index=False, if_exists="replace")
+        
+        columnas_info = []
+        for col, dtype in zip(df.columns, df.dtypes):
+            tipo_sql = "REAL" if "float" in str(dtype) else "INTEGER" if "int" in str(dtype) else "TEXT"
+            columnas_info.append(f"  - {col} {tipo_sql}")
+            
+        esquema = f"Tabla: {nombre_tabla}\nColumnas:\n" + "\n".join(columnas_info)
+        return conn, esquema, nombre_tabla, df
 
-    st.title("💬 Asistente SQL Conversacional")
-    st.caption("Consultá datos de tickets de soporte hablando en lenguaje natural")
+    elif nombre_archivo.endswith((".db", ".sqlite", ".sqlite3")):
+        temp_dir = tempfile.gettempdir()
+        temp_path = os.path.join(temp_dir, uploaded_file.name)
+        with open(temp_path, "wb") as f:
+            f.write(uploaded_file.getbuffer())
+            
+        conn = sqlite3.connect(temp_path, check_same_thread=False)
+        cursor = conn.cursor()
+        
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+        tablas = [row[0] for row in cursor.fetchall() if not row[0].startswith("sqlite_")]
+        
+        esquemas_tablas = []
+        for t in tablas:
+            cursor.execute(f"PRAGMA table_info({t});")
+            cols = [f"  - {col[1]} {col[2]}" for col in cursor.fetchall()]
+            esquemas_tablas.append(f"Tabla: {t}\nColumnas:\n" + "\n".join(cols))
+            
+        esquema = "\n\n".join(esquemas_tablas)
+        return conn, esquema, ", ".join(tablas), None
 
-    if not os.path.exists(DB_PATH):
-        st.error(f"No se encontró {DB_PATH}. Corré primero: `python generar_db.py`")
-        st.stop()
+    return None, None, None, None
 
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        st.error("Falta la variable de entorno GEMINI_API_KEY.")
-        st.stop()
+
+def renderizar_explorador_bd(conn: sqlite3.Connection, origen_nombre: str, es_personalizado: bool):
+    """Muestra un panel interactivo con la base de datos activa, tablas y filas."""
+    with st.expander(f"🗄️ **Explorar Base de Datos Activa:** `{origen_nombre}`", expanded=False):
+        cursor = conn.cursor()
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+        tablas = [row[0] for row in cursor.fetchall() if not row[0].startswith("sqlite_") and row[0] != "historial_consultas"]
+        
+        if not tablas:
+            st.info("No se encontraron tablas visibles en la base de datos.")
+            return
+
+        col_info_bd, col_tabla_sel = st.columns([1, 2])
+        
+        with col_info_bd:
+            st.markdown(f"**📌 Estado:** `Conectada`")
+            st.markdown(f"**📁 Tipo:** {'Archivo subido' if es_personalizado else 'Demo predeterminada (SQLite)'}")
+            tabla_seleccionada = st.selectbox("Seleccioná una tabla para previsualizar:", tablas)
+            
+        with col_tabla_sel:
+            if tabla_seleccionada:
+                df_tabla = pd.read_sql_query(f"SELECT * FROM {tabla_seleccionada}", conn)
+                m_filas, m_cols = df_tabla.shape
+                
+                c1, c2 = st.columns(2)
+                c1.metric("Total de filas", f"{m_filas:,}")
+                c2.metric("Total de columnas", m_cols)
+
+        st.markdown("---")
+        if tabla_seleccionada:
+            st.markdown(f"**📄 Primeras filas de la tabla `{tabla_seleccionada}`:**")
+            st.dataframe(df_tabla.head(50), use_container_width=True)
+
+
+def main():
+    st.set_page_config(
+        page_title="Asistente SQL Conversacional Universal", 
+        page_icon="💬", 
+        layout="wide",
+        initial_sidebar_state="expanded"
+    )
+    st.markdown("""
+        <style>
+            /* Le dice al navegador que no traduzca la app */
+            html, body, [data-testid="stAppViewContainer"] {
+                translate: no !important;
+            }
+        </style>
+        <script>
+            // Forzar los atributos 'lang' y 'notranslate' en la raíz real de la página
+            window.parent.document.documentElement.lang = 'es';
+            window.parent.document.documentElement.classList.add('notranslate');
+            window.parent.document.documentElement.setAttribute('ng-non-bindable', '');
+        </script>
+    """, unsafe_allow_html=True)
+
+    # Cabecera principal
+    st.title("💬 Asistente SQL Conversacional Universal")
+    st.caption("Consultá datos en lenguaje natural desde la demo de tickets o subiendo tu propio archivo")
 
     inicializar_tabla_historial()
-    model = cargar_modelo(api_key)
+
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        st.error("Falta la variable de entorno GROQ_API_KEY.")
+        st.stop()
+
+    client = cargar_cliente_groq(api_key)
+
+    # BARRA LATERAL: BOTÓN PERSISTENTE + CARGA DE ARCHIVOS PERSONALIZADOS Y GUÍAS
+    with st.sidebar:
+        # Botón de limpiar chat siempre visible arriba de todo
+        if st.button("🧹 Limpiar pantalla de chat", use_container_width=True, type="primary"):
+            st.session_state.messages = []
+            st.rerun()
+
+        st.divider()
+
+        st.header("📂 Fuente de Datos")
+        fuente_opcion = st.radio(
+            "Seleccioná el origen de los datos:",
+            ["Demo Predeterminada (Tickets)", "Cargar archivo propio (CSV / SQLite)"]
+        )
+        
+        conn_actual = None
+        esquema_actual = None
+        origen_nombre = "tickets.db"
+        es_personalizado = False
+
+        if fuente_opcion == "Cargar archivo propio (CSV / SQLite)":
+            archivo_subido = st.file_uploader("Subí tu archivo CSV o base SQLite:", type=["csv", "db", "sqlite", "sqlite3"])
+            if archivo_subido is not None:
+                conn_actual, esquema_actual, origen_nombre, _ = procesar_archivo_subido(archivo_subido)
+                st.success(f"✅ Cargado exitosamente: `{archivo_subido.name}`")
+                es_personalizado = True
+            else:
+                st.info("👆 Subí un archivo para comenzar a hacerle preguntas.")
+                st.stop()
+        else:
+            if not os.path.exists(DB_PATH_DEFAULT):
+                st.error(f"No se encontró {DB_PATH_DEFAULT}. Corré primero: `python generar_db.py`")
+                st.stop()
+            conn_actual = sqlite3.connect(DB_PATH_DEFAULT, check_same_thread=False)
+            esquema_actual = ESQUEMA_DEFAULT
+
+        st.divider()
+
+        # EJEMPLOS DE PREGUNTAS
+        if not es_personalizado:
+            st.header("💡 Ejemplos de preguntas")
+            
+            st.markdown("**📊 Métricas Generales & SLA**")
+            st.markdown("""
+            - ¿Cuántos tickets hay en total en la base?
+            - Porcentaje de cumplimiento de SLA por país
+            - ¿Cuántos tickets críticos incumplieron el SLA?
+            """)
+
+            st.markdown("**👥 Equipos & Categorías**")
+            st.markdown("""
+            - ¿Qué equipo tiene más tickets con SLA incumplido?
+            - ¿Cuál es la categoría más frecuente en tickets críticos?
+            - Cantidad de tickets asignados por equipo
+            """)
+
+            st.markdown("**🌎 Análisis por País y Tiempos**")
+            st.markdown("""
+            - Promedio de tiempo de resolución por país
+            - ¿Qué país tiene el mayor tiempo de resolución en tickets de error_pago?
+            - Evolución o cantidad de tickets en los últimos 30 días
+            """)
+        else:
+            st.header("💡 Qué podés preguntar sobre tu archivo")
+            st.markdown("""
+            - **Totales y Promedios:** *"¿Cuál es el promedio de [columna_numerica]?"*
+            - **Agrupaciones:** *"Mostrame un resumen de [columna_A] por [columna_B]"*
+            - **Filtros Específicos:** *"Buscá los registros donde [columna] sea mayor a X"*
+            - **Rankings:** *"Mostrame el top 5 de..."*
+            """)
+
+        st.divider()
+        st.header("🚀 Funcionalidades de la App")
+        st.markdown("""
+        - **Carga Universal:** Soporta CSVs y SQLite dinámicos.
+        - **Explorador Integrado:** Vista previa de la base activa en la pantalla principal.
+        - **IA Llama 3.3 70B:** Inferencia ultra rápida vía Groq.
+        - **Visualizaciones:** Gráficos y métricas automáticas con Plotly.
+        - **Historial y Exportación:** Selección múltiple para CSV/Excel.
+        """)
+
+    system_prompt = obtener_prompt_sistema(esquema_actual)
 
     if "messages" not in st.session_state:
         st.session_state.messages = []
 
+    # EXPLORADOR DE BASE DE DATOS EN LA PANTALLA PRINCIPAL
+    renderizar_explorador_bd(conn_actual, origen_nombre, es_personalizado)
+
+    st.markdown("---")
+
+    # RENDERIZADO DEL CHAT
     pregunta_sugerida = None
 
-    # Barra lateral
-    # Barra lateral
-    st.info("ℹ️ **Nota de rendimiento:** Esta demo utiliza el Tier Gratuito de la API de Gemini. Si realizás muchas consultas en muy pocos segundos, la API puede pedir una pausa de 30 segundos.")
-    with st.sidebar:
-        st.header("🚀 ¿Qué puede hacer esta app?")
-        st.markdown("""
-        - **Traducción SQL con IA:** Convierte preguntas en español a consultas SQLite.
-        - **Modo Chat:** Recuerda el contexto de la conversación para repreguntar.
-        - **Visualización Automática:** Genera gráficos de barras, líneas y tarjetas de métricas según los datos.
-        - **Explicación del SQL:** Explica en español sencillo qué hace cada consulta.
-        - **Sugerencias Inteligentes:** Propone preguntas de seguimiento para continuar analizando.
-        - **Exportación Flexible:** Permite descargar selecciones en CSV o Excel (con pestañas).
-        - **Gestión de Historial:** Permite borrar registros específicos o vaciar todo con confirmación.
-        """)
-        
-        st.divider()
-
-        st.header("💡 Ejemplos de preguntas")
-        
-        st.markdown("**📊 Métricas Generales & SLA**")
-        st.markdown("""
-        - ¿Cuántos tickets hay en total en la base?
-        - Porcentaje de cumplimiento de SLA por país
-        - ¿Cuántos tickets críticos incumplieron el SLA?
-        """)
-
-        st.markdown("**👥 Equipos & Categorías**")
-        st.markdown("""
-        - ¿Qué equipo tiene más tickets con SLA incumplido?
-        - ¿Cuál es la categoría más frecuente en tickets críticos?
-        - Cantidad de tickets asignados por equipo
-        """)
-
-        st.markdown("**🌎 Análisis por País y Tiempos**")
-        st.markdown("""
-        - Promedio de tiempo de resolución por país
-        - ¿Qué país tiene el mayor tiempo de resolución en tickets de error_pago?
-        - Evolución o cantidad de tickets en los últimos 30 días
-        """)
-
-        st.divider()
-        if st.button("🔄 Limpiar pantalla de chat", use_container_width=True):
-            st.session_state.messages = []
-            st.rerun()
-
-    # Renderizado del chat
+    # 1. Dibujar el historial de mensajes
     for idx_msg, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             if msg["role"] == "user":
                 st.write(msg["content"])
             else:
                 st.code(msg["sql"], language="sql")
-                if "df" in msg and msg["df"] is not None:
-                    # RENDERIZADO VISUAL (Métrica o Gráfico)
+                if "df" in msg and msg["df"] is not None and not msg["df"].empty:
                     renderizar_grafico_o_metrica(msg["df"])
-                    # TABLA DE DATOS
-                    st.dataframe(msg["df"], use_container_width=True)
 
                 if "explicacion" in msg and msg["explicacion"]:
                     with st.expander("💡 ¿Cómo funciona esta consulta?"):
@@ -276,14 +421,15 @@ def main():
                             if st.button(sug, key=f"sug_{idx_msg}_{idx_sug}", use_container_width=True):
                                 pregunta_sugerida = sug
 
-    pregunta_input = st.chat_input("Escribí tu pregunta sobre los tickets...")
+    # 2. Input de consulta abajo de todo
+    pregunta_input = st.chat_input("Escribí tu pregunta sobre los datos...")
     pregunta = pregunta_sugerida or pregunta_input
 
     if pregunta:
         st.session_state.messages.append({"role": "user", "content": pregunta})
-        if pregunta_sugerida:
-            st.rerun()
+        st.rerun()
 
+    # 3. Procesar mensaje recién ingresado
     if st.session_state.messages and st.session_state.messages[-1]["role"] == "user":
         pregunta_actual = st.session_state.messages[-1]["content"]
 
@@ -295,16 +441,13 @@ def main():
                 ])
 
                 try:
-                    res_json = procesar_consulta_completa(model, pregunta_actual, chat_history_text)
+                    res_json = procesar_consulta_completa(client, pregunta_actual, chat_history_text, system_prompt)
                     sql = res_json.get("sql", "")
                     explicacion = res_json.get("explicacion", "")
                     sugerencias = res_json.get("sugerencias", [])
                 except Exception as e:
                     error_str = str(e)
-                    if "429" in error_str or "Quota exceeded" in error_str:
-                        st.warning("⚠️ La API alcanzó un límite temporal de peticiones. Esperá unos 30 segundos e intentá de nuevo.")
-                    else:
-                        st.error(f"Error procesando con Gemini: {e}")
+                    st.error(f"Error procesando con Groq: {e}")
                     guardar_en_historial(pregunta_actual, "(no generado)", exitosa=False, error=error_str)
                     st.stop()
 
@@ -317,12 +460,12 @@ def main():
 
             df = None
             try:
-                df = ejecutar_sql(sql)
+                df = ejecutar_sql(sql, conn_actual)
                 if df.empty:
                     st.info("La consulta no devolvió resultados.")
                 else:
                     renderizar_grafico_o_metrica(df)
-                    st.dataframe(df, use_container_width=True)
+
                 guardar_en_historial(pregunta_actual, sql, exitosa=True)
             except Exception as e:
                 st.error(f"Error ejecutando SQL: {e}")
@@ -349,12 +492,33 @@ def main():
             st.write("Todavía no hay consultas registradas.")
         else:
             st.caption("Marcá las consultas para exportar o borrar individualmente:")
+            
+            # --- BOTONES DE SELECCIÓN MASIVA ---
+            col_sel_todo, col_desel_todo, _ = st.columns([1.5, 1.5, 4])
+            with col_sel_todo:
+                if st.button("☑️ Seleccionar todo", use_container_width=True):
+                    for id_reg in range(len(historial)):
+                        st.session_state[f"check_{id_reg}"] = True
+                    st.rerun()
+
+            with col_desel_todo:
+                if st.button("◻️ Deseleccionar todo", use_container_width=True):
+                    for id_reg in range(len(historial)):
+                        st.session_state[f"check_{id_reg}"] = False
+                    st.rerun()
+
+            st.markdown("---")
+
             consultas_a_exportar = []
             ids_seleccionados = []
             
             for id_reg, reg in enumerate(historial):
                 fecha_hora, preg, sql_gen, exitosa, error = reg
                 col_check, col_info = st.columns([0.06, 0.94])
+                
+                if f"check_{id_reg}" not in st.session_state:
+                    st.session_state[f"check_{id_reg}"] = False
+
                 with col_check:
                     marcado = st.checkbox("", key=f"check_{id_reg}")
                     if marcado:
@@ -376,7 +540,7 @@ def main():
                 
                 with col_csv:
                     if consultas_a_exportar:
-                        data_csv = convertir_multiples_a_csv(consultas_a_exportar)
+                        data_csv = convertir_multiples_a_csv(consultas_a_exportar, conn_actual)
                         st.download_button(
                             label="📄 Descargar CSV",
                             data=data_csv,
@@ -387,7 +551,7 @@ def main():
                     
                 with col_excel:
                     if consultas_a_exportar:
-                        data_excel = convertir_multiples_a_excel(consultas_a_exportar)
+                        data_excel = convertir_multiples_a_excel(consultas_a_exportar, conn_actual)
                         st.download_button(
                             label="📊 Descargar Excel",
                             data=data_excel,
@@ -398,7 +562,7 @@ def main():
 
                 with col_borrar_sel:
                     if st.button("🗑️ Borrar seleccionados", type="secondary", use_container_width=True):
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = sqlite3.connect(DB_PATH_DEFAULT)
                         cursor = conn.cursor()
                         placeholders = ",".join("?" * len(ids_seleccionados))
                         cursor.execute(f"SELECT id FROM historial_consultas WHERE pregunta IN ({placeholders})", ids_seleccionados)

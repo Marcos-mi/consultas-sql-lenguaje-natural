@@ -78,14 +78,9 @@ Accedé en tu navegador a http://localhost:8501.
 La aplicación solo permite ejecutar sentencias de lectura (SELECT). Cualquier consulta generada que intente modificar estructuradamente o alterar la base de datos es rechazada antes de tocar SQLite.
 
 🛠️ Stack Tecnológico
-Frontend / UI: Streamlit
-
-Motor de IA: API de Google Gemini (gemini-flash-latest)
-
-Visualización de Datos: Plotly Express
-
-Procesamiento de Datos: Pandas / OpenPyXL (Excel)
-
-Base de Datos: SQLite 3
-
-Lenguaje: Python 3
+- **Frontend / UI:** Streamlit
+- **Motor de IA / LLM:** API de Groq Cloud (Llama 3.3 70B - `llama-3.3-70b-versatile`)
+- **Visualización de Datos:** Plotly Express
+- **Procesamiento de Datos:** Pandas / OpenPyXL (Excel)
+- **Base de Datos:** SQLite 3
+- **Lenguaje:** Python 3

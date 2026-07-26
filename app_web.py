@@ -400,6 +400,25 @@ def main():
     pregunta_sugerida = None
 
     # 1. Dibujar el historial de mensajes
+    if not st.session_state.messages and not es_personalizado:
+        st.markdown("##### 🚀 Probá la demo con un clic:")
+        col1, col2, col3 = st.columns(3)
+        
+        pregunta_frecuente = None
+        
+        with col1:
+            if st.button("📊 ¿Cuántos tickets hay en total?", use_container_width=True):
+                pregunta_frecuente = "¿Cuántos tickets hay en total en la base?"
+        with col2:
+            if st.button("🌎 Cumplimiento de SLA por país", use_container_width=True):
+                pregunta_frecuente = "Mostrame el porcentaje de cumplimiento de SLA por país"
+        with col3:
+            if st.button("🚨 Tickets críticos incumplidos", use_container_width=True):
+                pregunta_frecuente = "¿Cuántos tickets críticos incumplieron el SLA?"
+
+        if pregunta_frecuente:
+            st.session_state.messages.append({"role": "user", "content": pregunta_frecuente})
+            st.rerun()
     for idx_msg, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             if msg["role"] == "user":
